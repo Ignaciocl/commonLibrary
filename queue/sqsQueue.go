@@ -2,11 +2,9 @@ package queue
 
 import (
 	"encoding/json"
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/session"
-	"github.com/aws/aws-sdk-go/service/sqs"
-	log "github.com/sirupsen/logrus"
 	"strings"
+
+	log "github.com/sirupsen/logrus"
 )
 
 const HoldingElements = 10000
@@ -14,36 +12,31 @@ const HoldingElements = 10000
 func (s *sqsQueue[T]) SendMessage(data T) error {
 	d, err := json.Marshal(data)
 	if err != nil {
-		log.Errorf("could not marshall message to send, %v", err)
 		return err
 	}
-	_, err = s.svc.SendMessage(&sqs.SendMessageInput{
-		MessageBody: aws.String(string(d)),
-		QueueUrl:    &s.queueUrl,
-	})
-	return err
+
+	return s.svc.SendMessage(s.queueUrl, string(d))
 }
 
 func (s *sqsQueue[T]) ReceiveMessage() (T, error) {
 	var data T
-	if dataReturned, err := s.svc.ReceiveMessage(&sqs.ReceiveMessageInput{
-		QueueUrl:          &s.queueUrl,
-		VisibilityTimeout: aws.Int64(10),
-		WaitTimeSeconds:   aws.Int64(10),
-	}); err != nil {
-		return data, err
-	} else if len(dataReturned.Messages) > 0 {
-		msg := dataReturned.Messages[0]
-		err = json.Unmarshal([]byte(*msg.Body), &data)
-		if err != nil {
-			_, err = s.svc.DeleteMessage(&sqs.DeleteMessageInput{
-				QueueUrl:      &s.queueUrl,
-				ReceiptHandle: msg.ReceiptHandle,
-			})
-		}
+	messages, err := s.svc.ReceiveMessage(s.queueUrl, 10, 10)
+	if err != nil {
 		return data, err
 	}
-	return data, nil
+
+	if len(messages) == 0 {
+		return data, nil
+	}
+
+	msg := messages[0]
+
+	err = json.Unmarshal([]byte(msg.Body), &data)
+	if err != nil {
+		err = s.svc.DeleteMessage(s.queueUrl, msg.ReceiptHandle)
+	}
+
+	return data, err
 }
 
 func (s *sqsQueue[T]) CreateReceiver() <-chan T {
@@ -84,46 +77,49 @@ type sqsQueue[T CheckableZero] struct {
 	onlyReceiver  chan T
 	multiReceiver []chan T
 	queueUrl      string
-	svc           *sqs.SQS
+	svc           SQSClient
 	sem           chan struct{}
 }
 
-func CreateQueue[T CheckableZero](sess *session.Session, cfgs *aws.Config, queueName string) (Queue[T], error) {
-	svc := sqs.New(sess, cfgs)
+func CreateQueue[T CheckableZero](
+	client SQSClient,
+	queueName string,
+) (Queue[T], error) {
 	var queueUrl string
-	if queues, err := svc.ListQueues(&sqs.ListQueuesInput{}); err != nil {
+
+	if queues, err := client.ListQueues(); err != nil {
 		log.Errorf("error while looking for queues: %v", err)
 		return nil, err
 	} else {
 		exists := false
-		for _, q := range queues.QueueUrls {
-			exists = strings.HasSuffix(*q, queueName)
+		for _, q := range queues {
+			exists = strings.HasSuffix(q, queueName)
 			if exists {
-				queueUrl = *q
+				queueUrl = q
 				break
 			}
 		}
 		if !exists {
-			if q, err := svc.CreateQueue(&sqs.CreateQueueInput{
-				QueueName: &queueName,
-				Attributes: map[string]*string{
-					"MessageRetentionPeriod": aws.String("86400"),
-				},
+			if q, err := client.CreateQueue(queueName, map[string]string{
+				"MessageRetentionPeriod": "86400",
 			}); err != nil {
 				log.Errorf("error while creating queue: %v", err)
 				return nil, err
 			} else {
-				queueUrl = *q.QueueUrl
+				queueUrl = q
 			}
 		}
 	}
+
 	sem := make(chan struct{}, 1)
 	sem <- struct{}{}
+
 	queue := sqsQueue[T]{
 		multiReceiver: make([]chan T, 0),
 		queueUrl:      queueUrl,
-		svc:           svc,
+		svc:           client,
 		sem:           sem,
 	}
+
 	return &queue, nil
 }
