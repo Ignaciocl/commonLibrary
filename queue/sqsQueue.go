@@ -64,13 +64,12 @@ func (s *sqsQueue[T]) CreateReceiver() <-chan T {
 func (s *sqsQueue[T]) AddReceiver() <-chan T {
 	if s.onlyReceiver == nil {
 		return s.CreateReceiver()
-	} else {
-		v := <-s.sem
-		channel := make(chan T, HoldingElements)
-		s.multiReceiver = append(s.multiReceiver, channel)
-		s.sem <- v
-		return channel
 	}
+	v := <-s.sem
+	channel := make(chan T, HoldingElements)
+	s.multiReceiver = append(s.multiReceiver, channel)
+	s.sem <- v
+	return channel
 }
 
 type sqsQueue[T CheckableZero] struct {
