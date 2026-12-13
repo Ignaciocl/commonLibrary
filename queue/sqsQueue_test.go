@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
 )
@@ -50,258 +51,218 @@ func newTestQueue(client *mockSQS) *sqsQueue[testMessage] {
 	}
 }
 
-func TestSendMessage(t *testing.T) {
-	client := &mockSQS{
-		sendMessageFunc: func(queueURL, body string) error {
-			if queueURL != "test-queue-url" {
-				t.Errorf("unexpected queue URL: %s", queueURL)
-			}
-
-			if body != `{"value":"hello"}` {
-				t.Errorf("unexpected body: %s", body)
-			}
-
-			return nil
-		},
-	}
-
-	q := newTestQueue(client)
-
-	if err := q.SendMessage(testMessage{Value: "hello"}); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+// receiving returns a receiveMessageFunc that hands out a single message.
+func receiving(body string) func(string, int64, int64) ([]SQSMessage, error) {
+	return func(string, int64, int64) ([]SQSMessage, error) {
+		return []SQSMessage{{Body: body, ReceiptHandle: "receipt-123"}}, nil
 	}
 }
 
-func TestSendMessageError(t *testing.T) {
-	expectedErr := errors.New("send failed")
+func TestSendMessage(t *testing.T) {
+	t.Run("sends the JSON-encoded message to the queue URL", func(t *testing.T) {
+		client := &mockSQS{
+			sendMessageFunc: func(queueURL, body string) error {
+				if queueURL != "test-queue-url" {
+					t.Errorf("unexpected queue URL: %s", queueURL)
+				}
+				if body != `{"value":"hello"}` {
+					t.Errorf("unexpected body: %s", body)
+				}
+				return nil
+			},
+		}
 
-	client := &mockSQS{
-		sendMessageFunc: func(queueURL, body string) error {
-			return expectedErr
-		},
-	}
+		if err := newTestQueue(client).SendMessage(testMessage{Value: "hello"}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
 
-	q := newTestQueue(client)
+	t.Run("returns the client error", func(t *testing.T) {
+		expectedErr := errors.New("send failed")
+		client := &mockSQS{
+			sendMessageFunc: func(string, string) error { return expectedErr },
+		}
 
-	err := q.SendMessage(testMessage{Value: "hello"})
+		err := newTestQueue(client).SendMessage(testMessage{Value: "hello"})
 
-	if !errors.Is(err, expectedErr) {
-		t.Fatalf("expected %v, got %v", expectedErr, err)
-	}
+		if !errors.Is(err, expectedErr) {
+			t.Fatalf("expected %v, got %v", expectedErr, err)
+		}
+	})
 }
 
 func TestReceiveMessage(t *testing.T) {
-	client := &mockSQS{
-		receiveMessageFunc: func(queueURL string, visibilityTimeout, waitTimeSeconds int64) ([]SQSMessage, error) {
-			if queueURL != "test-queue-url" {
-				t.Errorf("unexpected queue URL")
-			}
+	t.Run("returns the decoded message and deletes it", func(t *testing.T) {
+		deleted := false
+		client := &mockSQS{
+			receiveMessageFunc: func(queueURL string, visibilityTimeout, waitTimeSeconds int64) ([]SQSMessage, error) {
+				if queueURL != "test-queue-url" {
+					t.Errorf("unexpected queue URL: %s", queueURL)
+				}
+				if visibilityTimeout != 10 || waitTimeSeconds != 10 {
+					t.Errorf("unexpected receive configuration: %d, %d", visibilityTimeout, waitTimeSeconds)
+				}
+				return []SQSMessage{{Body: `{"value":"hello"}`, ReceiptHandle: "receipt-123"}}, nil
+			},
+			deleteMessageFunc: func(queueURL, receiptHandle string) error {
+				deleted = true
+				if queueURL != "test-queue-url" || receiptHandle != "receipt-123" {
+					t.Errorf("unexpected delete of %s / %s", queueURL, receiptHandle)
+				}
+				return nil
+			},
+		}
 
-			if visibilityTimeout != 10 || waitTimeSeconds != 10 {
-				t.Errorf("unexpected receive configuration")
-			}
+		got, err := newTestQueue(client).ReceiveMessage()
 
-			return []SQSMessage{
-				{
-					Body:          `{"value":"hello"}`,
-					ReceiptHandle: "receipt-123",
-				},
-			}, nil
-		},
-	}
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got.Value != "hello" {
+			t.Errorf("expected hello, got %s", got.Value)
+		}
+		if !deleted {
+			t.Error("expected the message to be deleted")
+		}
+	})
 
-	q := newTestQueue(client)
+	t.Run("returns a zero value when the queue is empty", func(t *testing.T) {
+		client := &mockSQS{
+			receiveMessageFunc: func(string, int64, int64) ([]SQSMessage, error) { return nil, nil },
+		}
 
-	got, err := q.ReceiveMessage()
+		got, err := newTestQueue(client).ReceiveMessage()
 
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !got.IsZero() {
+			t.Errorf("expected zero value, got %+v", got)
+		}
+	})
 
-	if got.Value != "hello" {
-		t.Errorf("expected hello, got %s", got.Value)
-	}
+	t.Run("returns the receive error", func(t *testing.T) {
+		expectedErr := errors.New("receive failed")
+		client := &mockSQS{
+			receiveMessageFunc: func(string, int64, int64) ([]SQSMessage, error) { return nil, expectedErr },
+		}
+
+		_, err := newTestQueue(client).ReceiveMessage()
+
+		if !errors.Is(err, expectedErr) {
+			t.Fatalf("expected %v, got %v", expectedErr, err)
+		}
+	})
+
+	t.Run("deletes invalid JSON and returns the unmarshal error", func(t *testing.T) {
+		deleted := false
+		client := &mockSQS{
+			receiveMessageFunc: receiving("invalid-json"),
+			deleteMessageFunc: func(_, receiptHandle string) error {
+				deleted = true
+				if receiptHandle != "receipt-123" {
+					t.Errorf("unexpected receipt handle: %s", receiptHandle)
+				}
+				return nil
+			},
+		}
+
+		_, err := newTestQueue(client).ReceiveMessage()
+
+		var syntaxErr *json.SyntaxError
+		if !errors.As(err, &syntaxErr) {
+			t.Fatalf("expected a JSON syntax error, got %v", err)
+		}
+		if !deleted {
+			t.Error("expected invalid message to be deleted")
+		}
+	})
+
+	t.Run("returns the delete error", func(t *testing.T) {
+		expectedErr := errors.New("delete failed")
+		client := &mockSQS{
+			receiveMessageFunc: receiving(`{"value":"hello"}`),
+			deleteMessageFunc:  func(string, string) error { return expectedErr },
+		}
+
+		_, err := newTestQueue(client).ReceiveMessage()
+
+		if !errors.Is(err, expectedErr) {
+			t.Fatalf("expected %v, got %v", expectedErr, err)
+		}
+	})
 }
 
-func TestReceiveMessageEmptyQueue(t *testing.T) {
-	client := &mockSQS{
-		receiveMessageFunc: func(string, int64, int64) ([]SQSMessage, error) {
-			return nil, nil
-		},
-	}
+func TestCreateQueue(t *testing.T) {
+	t.Run("reuses an existing queue", func(t *testing.T) {
+		client := &mockSQS{
+			listQueuesFunc: func() ([]string, error) {
+				return []string{"https://sqs.example.com/existing-queue"}, nil
+			},
+			createQueueFunc: func(string, map[string]string) (string, error) {
+				t.Fatal("CreateQueue should not be called")
+				return "", nil
+			},
+		}
 
-	q := newTestQueue(client)
+		q, err := CreateQueue[testMessage](client, "existing-queue")
 
-	got, err := q.ReceiveMessage()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if url := q.(*sqsQueue[testMessage]).queueUrl; url != "https://sqs.example.com/existing-queue" {
+			t.Errorf("unexpected queue URL: %s", url)
+		}
+	})
 
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	t.Run("creates a missing queue with one-day retention", func(t *testing.T) {
+		client := &mockSQS{
+			listQueuesFunc: func() ([]string, error) { return nil, nil },
+			createQueueFunc: func(name string, attributes map[string]string) (string, error) {
+				if name != "new-queue" {
+					t.Errorf("unexpected queue name: %s", name)
+				}
+				if attributes["MessageRetentionPeriod"] != "86400" {
+					t.Errorf("unexpected retention period: %s", attributes["MessageRetentionPeriod"])
+				}
+				return "https://sqs.example.com/new-queue", nil
+			},
+		}
 
-	if !got.IsZero() {
-		t.Errorf("expected zero value, got %+v", got)
-	}
-}
+		q, err := CreateQueue[testMessage](client, "new-queue")
 
-func TestReceiveMessageError(t *testing.T) {
-	expectedErr := errors.New("receive failed")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if url := q.(*sqsQueue[testMessage]).queueUrl; url != "https://sqs.example.com/new-queue" {
+			t.Errorf("unexpected queue URL: %s", url)
+		}
+	})
 
-	client := &mockSQS{
-		receiveMessageFunc: func(string, int64, int64) ([]SQSMessage, error) {
-			return nil, expectedErr
-		},
-	}
+	t.Run("returns the list error", func(t *testing.T) {
+		expectedErr := errors.New("list failed")
+		client := &mockSQS{
+			listQueuesFunc: func() ([]string, error) { return nil, expectedErr },
+		}
 
-	q := newTestQueue(client)
+		_, err := CreateQueue[testMessage](client, "test-queue")
 
-	_, err := q.ReceiveMessage()
+		if !errors.Is(err, expectedErr) {
+			t.Fatalf("expected %v, got %v", expectedErr, err)
+		}
+	})
 
-	if !errors.Is(err, expectedErr) {
-		t.Fatalf("expected %v, got %v", expectedErr, err)
-	}
-}
+	t.Run("returns the create error", func(t *testing.T) {
+		expectedErr := errors.New("create failed")
+		client := &mockSQS{
+			listQueuesFunc:  func() ([]string, error) { return nil, nil },
+			createQueueFunc: func(string, map[string]string) (string, error) { return "", expectedErr },
+		}
 
-func TestReceiveMessageInvalidJSONDeletesMessage(t *testing.T) {
-	deleted := false
+		_, err := CreateQueue[testMessage](client, "test-queue")
 
-	client := &mockSQS{
-		receiveMessageFunc: func(string, int64, int64) ([]SQSMessage, error) {
-			return []SQSMessage{
-				{
-					Body:          "invalid-json",
-					ReceiptHandle: "receipt-123",
-				},
-			}, nil
-		},
-		deleteMessageFunc: func(queueURL, receiptHandle string) error {
-			deleted = true
-
-			if receiptHandle != "receipt-123" {
-				t.Errorf("unexpected receipt handle")
-			}
-
-			return nil
-		},
-	}
-
-	q := newTestQueue(client)
-
-	_, err := q.ReceiveMessage()
-
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if !deleted {
-		t.Error("expected invalid message to be deleted")
-	}
-}
-
-func TestReceiveMessageDeleteError(t *testing.T) {
-	expectedErr := errors.New("delete failed")
-
-	client := &mockSQS{
-		receiveMessageFunc: func(string, int64, int64) ([]SQSMessage, error) {
-			return []SQSMessage{
-				{Body: "invalid-json", ReceiptHandle: "receipt-123"},
-			}, nil
-		},
-		deleteMessageFunc: func(string, string) error {
-			return expectedErr
-		},
-	}
-
-	q := newTestQueue(client)
-
-	_, err := q.ReceiveMessage()
-
-	if !errors.Is(err, expectedErr) {
-		t.Fatalf("expected %v, got %v", expectedErr, err)
-	}
-}
-
-func TestCreateQueueExistingQueue(t *testing.T) {
-	client := &mockSQS{
-		listQueuesFunc: func() ([]string, error) {
-			return []string{"https://sqs.example.com/existing-queue"}, nil
-		},
-		createQueueFunc: func(string, map[string]string) (string, error) {
-			t.Fatal("CreateQueue should not be called")
-			return "", nil
-		},
-	}
-
-	q, err := CreateQueue[testMessage](client, "existing-queue")
-
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if q.(*sqsQueue[testMessage]).queueUrl != "https://sqs.example.com/existing-queue" {
-		t.Error("unexpected queue URL")
-	}
-}
-
-func TestCreateQueueNewQueue(t *testing.T) {
-	client := &mockSQS{
-		listQueuesFunc: func() ([]string, error) {
-			return nil, nil
-		},
-		createQueueFunc: func(name string, attributes map[string]string) (string, error) {
-			if name != "new-queue" {
-				t.Errorf("unexpected queue name: %s", name)
-			}
-
-			if attributes["MessageRetentionPeriod"] != "86400" {
-				t.Error("unexpected retention period")
-			}
-
-			return "https://sqs.example.com/new-queue", nil
-		},
-	}
-
-	q, err := CreateQueue[testMessage](client, "new-queue")
-
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if q.(*sqsQueue[testMessage]).queueUrl != "https://sqs.example.com/new-queue" {
-		t.Error("unexpected queue URL")
-	}
-}
-
-func TestCreateQueueListError(t *testing.T) {
-	expectedErr := errors.New("list failed")
-
-	client := &mockSQS{
-		listQueuesFunc: func() ([]string, error) {
-			return nil, expectedErr
-		},
-	}
-
-	_, err := CreateQueue[testMessage](client, "test-queue")
-
-	if !errors.Is(err, expectedErr) {
-		t.Fatalf("expected %v, got %v", expectedErr, err)
-	}
-}
-
-func TestCreateQueueCreateError(t *testing.T) {
-	expectedErr := errors.New("create failed")
-
-	client := &mockSQS{
-		listQueuesFunc: func() ([]string, error) {
-			return nil, nil
-		},
-		createQueueFunc: func(string, map[string]string) (string, error) {
-			return "", expectedErr
-		},
-	}
-
-	_, err := CreateQueue[testMessage](client, "test-queue")
-
-	if !errors.Is(err, expectedErr) {
-		t.Fatalf("expected %v, got %v", expectedErr, err)
-	}
+		if !errors.Is(err, expectedErr) {
+			t.Fatalf("expected %v, got %v", expectedErr, err)
+		}
+	})
 }

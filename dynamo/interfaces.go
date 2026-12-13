@@ -22,26 +22,28 @@ type Table[T StorableDynamo] interface {
 	// Returns:
 	//   - error: a marshaling, context, or DynamoDB request error.
 	Put(ctx context.Context, item T) error
-	// Get retrieves an item by its partition-key value.
+	// Get retrieves an item by its full primary key.
 	//
 	// Parameters:
 	//   - ctx: controls cancellation and the request deadline.
 	//   - key: value for the model's partition-key attribute.
+	//   - rangeKey: the range-key value; exactly one when the table has a range key, none otherwise.
 	//
 	// Returns:
 	//   - T: retrieved item, or the zero value if retrieval fails.
-	//   - error: a key-marshaling, not-found, context, or DynamoDB request error.
-	Get(ctx context.Context, key any) (T, error)
-	// Delete removes an item and returns its previous value.
+	//   - error: ErrRangeKeyRequired, ErrNoRangeKey, or a key-marshaling, not-found, context, or DynamoDB request error.
+	Get(ctx context.Context, key any, rangeKey ...any) (T, error)
+	// Delete removes an item by its full primary key and returns its previous value.
 	//
 	// Parameters:
 	//   - ctx: controls cancellation and the request deadline.
 	//   - key: value for the model's partition-key attribute.
+	//   - rangeKey: the range-key value; exactly one when the table has a range key, none otherwise.
 	//
 	// Returns:
 	//   - T: previous item, or the zero value if unavailable.
-	//   - error: a key-marshaling, context, or DynamoDB request error.
-	Delete(ctx context.Context, key any) (T, error)
+	//   - error: ErrRangeKeyRequired, ErrNoRangeKey, or a key-marshaling, not-found, context, or DynamoDB request error.
+	Delete(ctx context.Context, key any, rangeKey ...any) (T, error)
 	// QueryBy returns items matching the supplied key and options.
 	//
 	// Parameters:

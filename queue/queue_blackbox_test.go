@@ -69,49 +69,56 @@ func (f *fakeSQS) enqueue(body string) {
 	f.ready = append(f.ready, queue.SQSMessage{Body: body, ReceiptHandle: "rh"})
 }
 
-// CreateQueue must reuse an existing queue instead of creating a new one, and
-// SendMessage must publish the JSON-encoded payload to that queue's URL.
-func TestCreateQueueReusesExistingQueueForSend(t *testing.T) {
-	existing := "https://sqs.test/000/orders"
-	client := &fakeSQS{queues: []string{existing}}
+func TestPublicAPI_CreateQueue(t *testing.T) {
+	t.Run("reuses an existing queue and SendMessage posts JSON to it", func(t *testing.T) {
+		existing := "https://sqs.test/000/orders"
+		client := &fakeSQS{queues: []string{existing}}
 
-	q, err := queue.CreateQueue[event](client, "orders")
-	if err != nil {
-		t.Fatalf("CreateQueue: %v", err)
-	}
-	if err := q.SendMessage(event{Value: "paid"}); err != nil {
-		t.Fatalf("SendMessage: %v", err)
-	}
+		q, err := queue.CreateQueue[event](client, "orders")
+		if err != nil {
+			t.Fatalf("CreateQueue: %v", err)
+		}
+		if err := q.SendMessage(event{Value: "paid"}); err != nil {
+			t.Fatalf("SendMessage: %v", err)
+		}
 
-	if len(client.queues) != 1 {
-		t.Fatalf("expected no new queue to be created, queues = %v", client.queues)
-	}
-	if got := client.sent[existing]; len(got) != 1 || got[0] != `{"value":"paid"}` {
-		t.Fatalf("sent to %s = %v, want one JSON message", existing, got)
-	}
+		if len(client.queues) != 1 {
+			t.Fatalf("expected no new queue to be created, queues = %v", client.queues)
+		}
+		if got := client.sent[existing]; len(got) != 1 || got[0] != `{"value":"paid"}` {
+			t.Fatalf("sent to %s = %v, want one JSON message", existing, got)
+		}
+	})
 }
 
-// Every channel returned by CreateReceiver/AddReceiver must observe each
-// received message (fan-out semantics).
-func TestAddReceiverBroadcastsToAllReceivers(t *testing.T) {
-	client := &fakeSQS{}
-	q, err := queue.CreateQueue[event](client, "events")
-	if err != nil {
-		t.Fatalf("CreateQueue: %v", err)
-	}
-
-	first := q.CreateReceiver()
-	second := q.AddReceiver()
-	client.enqueue(`{"value":"hello"}`) // only after both receivers are registered
-
-	for name, ch := range map[string]<-chan event{"first": first, "second": second} {
-		select {
-		case got := <-ch:
-			if got.Value != "hello" {
-				t.Errorf("%s receiver got %+v, want hello", name, got)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("%s receiver did not get the message", name)
+func TestPublicAPI_AddReceiver(t *testing.T) {
+	t.Run("delivers each message to the first and the added receiver", func(t *testing.T) {
+		client := &fakeSQS{}
+		q, err := queue.CreateQueue[event](client, "events")
+		if err != nil {
+			t.Fatalf("CreateQueue: %v", err)
 		}
+
+		first := q.CreateReceiver()
+		second := q.AddReceiver()
+		client.enqueue(`{"value":"hello"}`) // only after both receivers are registered
+
+		if got := receiveWithin(t, first); got.Value != "hello" {
+			t.Errorf("first receiver got %+v, want hello", got)
+		}
+		if got := receiveWithin(t, second); got.Value != "hello" {
+			t.Errorf("added receiver got %+v, want hello", got)
+		}
+	})
+}
+
+func receiveWithin(t *testing.T, ch <-chan event) event {
+	t.Helper()
+	select {
+	case got := <-ch:
+		return got
+	case <-time.After(2 * time.Second):
+		t.Fatal("receiver did not get the message")
+		return event{}
 	}
 }

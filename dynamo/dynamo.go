@@ -10,10 +10,20 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+var (
+	// ErrRangeKeyRequired is returned by Get and Delete when the table has a
+	// range key and no range-key value was passed.
+	ErrRangeKeyRequired = errors.New("dynamo: table has a range key; pass its value")
+	// ErrNoRangeKey is returned by Get and Delete when a range-key value was
+	// passed for a table without a range key.
+	ErrNoRangeKey = errors.New("dynamo: table has no range key")
+)
+
 // Dynamo provides typed operations for a DynamoDB table. T must implement
 // StorableDynamo so the wrapper can determine the table's partition-key name.
 type Dynamo[T StorableDynamo] struct {
-	table dynamo.Table
+	table    dynamo.Table
+	rangeKey string // range-key attribute name; empty for hash-only tables
 }
 
 // FilterData describes a DynamoDB filter expression and its placeholder values.
@@ -106,19 +116,40 @@ func (d *Dynamo[T]) Put(ctx context.Context, item T) error {
 	return d.table.Put(item).Run(ctx)
 }
 
-// Get retrieves an item by its partition-key value.
+// Get retrieves an item by its full primary key.
 //
 // Parameters:
 //   - ctx: controls cancellation and the request deadline.
 //   - key: value for the partition-key attribute returned by T.GetTableId.
+//   - rangeKey: the range-key value; required (exactly one) when the table has a range key, omitted otherwise.
 //
 // Returns:
 //   - T: the retrieved item, or the zero value if retrieval fails.
-//   - error: a key-marshaling error, item-not-found error, context error, or DynamoDB request error.
-func (d *Dynamo[T]) Get(ctx context.Context, key any) (T, error) {
+//   - error: ErrRangeKeyRequired or ErrNoRangeKey for a wrong number of range-key values, or a
+//     key-marshaling error, item-not-found error, context error, or DynamoDB request error.
+func (d *Dynamo[T]) Get(ctx context.Context, key any, rangeKey ...any) (T, error) {
 	var t T
-	err := d.table.Get(t.GetTableId(), key).One(ctx, &t)
+	if err := d.checkRangeKey(rangeKey); err != nil {
+		return t, err
+	}
+	query := d.table.Get(t.GetTableId(), key)
+	if d.rangeKey != "" {
+		query.Range(d.rangeKey, dynamo.Equal, rangeKey[0])
+	}
+	err := query.One(ctx, &t)
 	return t, err
+}
+
+// checkRangeKey fails fast with a clear error instead of DynamoDB's
+// "number of conditions on the keys is invalid".
+func (d *Dynamo[T]) checkRangeKey(values []any) error {
+	switch {
+	case d.rangeKey != "" && len(values) != 1:
+		return ErrRangeKeyRequired
+	case d.rangeKey == "" && len(values) != 0:
+		return ErrNoRangeKey
+	}
+	return nil
 }
 
 // Scan returns all table items matching the optional filter.
@@ -178,18 +209,27 @@ func (d *Dynamo[T]) QueryBy(ctx context.Context, options QueryOptions) ([]T, err
 	return result, err
 }
 
-// Delete removes an item by its partition-key value and returns its previous value.
+// Delete removes an item by its full primary key and returns its previous value.
 //
 // Parameters:
 //   - ctx: controls cancellation and the request deadline.
 //   - key: value for the partition-key attribute returned by T.GetTableId.
+//   - rangeKey: the range-key value; required (exactly one) when the table has a range key, omitted otherwise.
 //
 // Returns:
 //   - T: the previous item, or the zero value if it could not be retrieved.
-//   - error: a key-marshaling error, context error, or DynamoDB request error.
-func (d *Dynamo[T]) Delete(ctx context.Context, key any) (T, error) {
+//   - error: ErrRangeKeyRequired or ErrNoRangeKey for a wrong number of range-key values, or a
+//     key-marshaling error, item-not-found error, context error, or DynamoDB request error.
+func (d *Dynamo[T]) Delete(ctx context.Context, key any, rangeKey ...any) (T, error) {
 	var t T
-	err := d.table.Delete(t.GetTableId(), key).OldValue(ctx, &t)
+	if err := d.checkRangeKey(rangeKey); err != nil {
+		return t, err
+	}
+	del := d.table.Delete(t.GetTableId(), key)
+	if d.rangeKey != "" {
+		del.Range(d.rangeKey, rangeKey[0])
+	}
+	err := del.OldValue(ctx, &t)
 	return t, err
 }
 
@@ -231,8 +271,12 @@ func CreateDynamoTable[T StorableDynamo](ctx context.Context, tableName string, 
 			return Dynamo[T]{}, err
 		}
 		var t T
-		if err := db.CreateTable(tableName, t).OnDemand(true).Run(ctx); err != nil {
+		// Wait blocks until the new table is ACTIVE, so it is usable on return.
+		if err := db.CreateTable(tableName, t).OnDemand(true).Wait(ctx); err != nil {
 			log.Errorf("could not create table: %s", err.Error())
+			return Dynamo[T]{}, err
+		}
+		if description, err = table.table.Describe().Run(ctx); err != nil {
 			return Dynamo[T]{}, err
 		}
 	} else if !description.Active() {
@@ -240,5 +284,6 @@ func CreateDynamoTable[T StorableDynamo](ctx context.Context, tableName string, 
 			return Dynamo[T]{}, err
 		}
 	}
+	table.rangeKey = description.RangeKey
 	return table, nil
 }

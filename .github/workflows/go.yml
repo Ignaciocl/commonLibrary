@@ -7,6 +7,14 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      dynamodb:
+        image: amazon/dynamodb-local:3.3.2
+        ports:
+          - 8000:8000
+    env:
+      # dynamo tests use this instead of downloading and running DynamoDB Local.
+      DYNAMODB_TEST_ENDPOINT: http://127.0.0.1:8000
     steps:
       - name: Check out repository
         uses: actions/checkout@v4

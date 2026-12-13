@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"net"
 	"os"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -79,9 +79,12 @@ type visit struct {
 func (v visit) GetPrimaryKey() string   { return v.Pet }
 func (v visit) GetSecondaryKey() string { return v.Date }
 
-// tableName gives each test its own table so tests are independent.
+// tableName gives each (sub)test its own table so cases are independent.
+// It hashes the test name because Postgres identifiers max out at 63 bytes.
 func tableName(t *testing.T) string {
-	return "t_" + strings.ToLower(strings.NewReplacer("/", "_", "-", "_").Replace(t.Name()))
+	h := fnv.New64a()
+	h.Write([]byte(t.Name()))
+	return fmt.Sprintf("t_%x", h.Sum64())
 }
 
 func newPets(t *testing.T) db.DB[pet] {
@@ -123,189 +126,337 @@ func newVisits(t *testing.T) db.WithIndex[visit] {
 	return store
 }
 
-// Issue: keys and payloads were spliced into SQL, so quotes broke queries and
-// crafted keys could change their meaning.
-func TestQuotesAndInjectionAreTreatedAsData(t *testing.T) {
-	ctx := context.Background()
-	pets := newPets(t)
-
-	tricky := pet{ID: "o'brien", Name: `Rex "the" 'dog'; DROP TABLE x; --`}
-	if err := pets.Insert(ctx, tricky); err != nil {
-		t.Fatalf("Insert: %v", err)
-	}
-	got, err := pets.Get(ctx, tricky.ID)
-	if err != nil || got != tricky {
-		t.Fatalf("Get = %+v, %v; want %+v", got, err, tricky)
-	}
-	if _, err := pets.Get(ctx, "x' OR '1'='1"); !errors.Is(err, db.ErrNotFound) {
-		t.Fatalf("Get(injection) error = %v, want ErrNotFound", err)
-	}
-
-	visits := newVisits(t)
-	if err := visits.Insert(ctx, visit{Pet: "rex", Date: "2026-01-01"}); err != nil {
-		t.Fatalf("Insert visit: %v", err)
-	}
-	if got, err := visits.GetSecondary(ctx, "x' OR '1'='1"); err != nil || len(got) != 0 {
-		t.Fatalf("GetSecondary(injection) = %+v, %v; want no rows", got, err)
-	}
-}
-
-// Issue: writes used Query without closing the rows, leaking one connection
-// per call until Postgres refused new clients (max_connections defaults to 100).
-func TestManyWritesDoNotExhaustConnections(t *testing.T) {
-	ctx := context.Background()
-	pets := newPets(t)
-
-	for i := range 150 {
-		p := pet{ID: fmt.Sprint(i), Name: "a"}
-		if err := pets.Insert(ctx, p); err != nil {
-			t.Fatalf("Insert #%d: %v", i, err)
-		}
-		p.Name = "b"
-		if err := pets.Update(ctx, p); err != nil {
-			t.Fatalf("Update #%d: %v", i, err)
-		}
-		if _, err := pets.Delete(ctx, p.ID); err != nil {
-			t.Fatalf("Delete #%d: %v", i, err)
-		}
-	}
-}
-
-// Issue: Insert/Update/Delete returned nothing, so failures were invisible.
-func TestWriteFailuresAreReported(t *testing.T) {
-	ctx := context.Background()
-	pets := newPets(t)
-	rex := pet{ID: "rex", Name: "Rex"}
-
-	if err := pets.Insert(ctx, rex); err != nil {
-		t.Fatalf("Insert: %v", err)
-	}
-	if err := pets.Insert(ctx, pet{ID: "rex", Name: "Other"}); !errors.Is(err, db.ErrAlreadyExists) {
-		t.Errorf("duplicate Insert error = %v, want ErrAlreadyExists", err)
-	}
-	if err := pets.Update(ctx, pet{ID: "ghost"}); !errors.Is(err, db.ErrNotFound) {
-		t.Errorf("Update(missing) error = %v, want ErrNotFound", err)
-	}
-	if _, err := pets.Delete(ctx, "ghost"); !errors.Is(err, db.ErrNotFound) {
-		t.Errorf("Delete(missing) error = %v, want ErrNotFound", err)
-	}
-	if err := pets.Insert(ctx, pet{ID: "bad", Extra: make(chan int)}); err == nil {
-		t.Errorf("Insert of unmarshalable value returned nil error")
-	}
-
-	all, err := pets.GetAll(ctx)
-	if err != nil || len(all) != 1 || all[0] != rex {
-		t.Fatalf("GetAll = %+v, %v; want only %+v", all, err, rex)
-	}
-}
-
-// Issue: the indexed table inherited Get/Delete from the single-key table,
-// which scanned 2 columns from a 3-column table and always failed.
-func TestWithIndexLookupsAndDeletes(t *testing.T) {
-	ctx := context.Background()
-	visits := newVisits(t)
-	a1 := visit{Pet: "a", Date: "1", Note: "first"}
-	a2 := visit{Pet: "a", Date: "2", Note: "second"}
-	b1 := visit{Pet: "b", Date: "1", Note: "other"}
-	for _, v := range []visit{a1, a2, b1} {
-		if err := visits.Insert(ctx, v); err != nil {
+func seedVisits(t *testing.T, store db.WithIndex[visit], visits ...visit) {
+	t.Helper()
+	for _, v := range visits {
+		if err := store.Insert(context.Background(), v); err != nil {
 			t.Fatalf("Insert %+v: %v", v, err)
 		}
 	}
-
-	a1.Note = "edited"
-	if err := visits.Update(ctx, a1); err != nil {
-		t.Fatalf("Update: %v", err)
-	}
-	if got, err := visits.GetBoth(ctx, "a", "1"); err != nil || got != a1 {
-		t.Fatalf("GetBoth = %+v, %v; want %+v", got, err, a1)
-	}
-	if got, err := visits.GetPrimary(ctx, "a"); err != nil || len(got) != 2 || got[0] != a1 || got[1] != a2 {
-		t.Fatalf("GetPrimary = %+v, %v; want [a1 a2]", got, err)
-	}
-	if got, err := visits.GetSecondary(ctx, "1"); err != nil || len(got) != 2 || got[0] != a1 || got[1] != b1 {
-		t.Fatalf("GetSecondary = %+v, %v; want [a1 b1]", got, err)
-	}
-
-	if got, err := visits.DeleteSpecific(ctx, "a", "1"); err != nil || got != a1 {
-		t.Fatalf("DeleteSpecific = %+v, %v; want %+v", got, err, a1)
-	}
-	if _, err := visits.DeleteSpecific(ctx, "a", "1"); !errors.Is(err, db.ErrNotFound) {
-		t.Fatalf("second DeleteSpecific error = %v, want ErrNotFound", err)
-	}
-	if got, err := visits.DeletePrimary(ctx, "a"); err != nil || len(got) != 1 || got[0] != a2 {
-		t.Fatalf("DeletePrimary = %+v, %v; want [a2]", got, err)
-	}
-	if got, err := visits.GetAll(ctx); err != nil || len(got) != 1 || got[0] != b1 {
-		t.Fatalf("GetAll = %+v, %v; want [b1]", got, err)
-	}
 }
 
-// Issue: Get reported every failure (including real query errors) as
-// ErrNotFound, and there was no way to cancel a call.
-func TestGetSeparatesNotFoundFromFailures(t *testing.T) {
-	pets := newPets(t)
+var (
+	visitA1 = visit{Pet: "a", Date: "1", Note: "first"}
+	visitA2 = visit{Pet: "a", Date: "2", Note: "second"}
+	visitB1 = visit{Pet: "b", Date: "1", Note: "other"}
+)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := pets.Get(ctx, "rex"); !errors.Is(err, context.Canceled) {
-		t.Errorf("Get(canceled ctx) error = %v, want context.Canceled", err)
-	}
+func TestCreateDB(t *testing.T) {
+	t.Run("accepts a DSN that already has options", func(t *testing.T) {
+		store, err := db.CreateDB[pet](context.Background(), tableName(t), baseURL+"&application_name=commonlib_test")
 
-	pets.Close()
-	_, err := pets.Get(context.Background(), "rex")
-	if err == nil || errors.Is(err, db.ErrNotFound) {
-		t.Errorf("Get(closed db) error = %v, want a non-ErrNotFound failure", err)
-	}
-}
-
-// Issue: the constructor appended "?sslmode=disable" to any URL, broke DSNs
-// that already had options, ignored connection failures, and spliced the table
-// name into SQL unchecked.
-func TestCreateDBValidatesInputsAndRespectsDSN(t *testing.T) {
-	ctx := context.Background()
-
-	withOptions := baseURL + "&application_name=commonlib_test"
-	store, err := db.CreateDB[pet](ctx, tableName(t), withOptions)
-	if err != nil {
-		t.Fatalf("CreateDB with extra DSN options: %v", err)
-	}
-	store.Close()
-
-	if _, err := db.CreateDB[pet](ctx, "pets; DROP TABLE x", baseURL); !errors.Is(err, db.ErrInvalidTableName) {
-		t.Errorf("CreateDB(bad name) error = %v, want ErrInvalidTableName", err)
-	}
-
-	unreachable := "postgres://u:p@127.0.0.1:1/x?sslmode=disable&connect_timeout=2"
-	if _, err := db.CreateDBWithIndex[visit](ctx, "visits", unreachable); err == nil {
-		t.Errorf("CreateDBWithIndex(unreachable) returned nil error")
-	}
-}
-
-// Issue: Insert checked for the row and then inserted, so concurrent inserts of
-// the same key raced. Exactly one must win.
-func TestConcurrentInsertsOfSameKeyStoreOnce(t *testing.T) {
-	ctx := context.Background()
-	pets := newPets(t)
-
-	const workers = 20
-	errs := make([]error, workers)
-	var wg sync.WaitGroup
-	for i := range workers {
-		wg.Go(func() { errs[i] = pets.Insert(ctx, pet{ID: "rex", Name: fmt.Sprint(i)}) })
-	}
-	wg.Wait()
-
-	wins := 0
-	for _, err := range errs {
-		switch {
-		case err == nil:
-			wins++
-		case !errors.Is(err, db.ErrAlreadyExists):
-			t.Errorf("unexpected Insert error: %v", err)
+		if err != nil {
+			t.Fatalf("CreateDB: %v", err)
 		}
-	}
-	if wins != 1 {
-		t.Fatalf("%d inserts succeeded, want exactly 1", wins)
-	}
+		store.Close()
+	})
+
+	t.Run("rejects an invalid table name", func(t *testing.T) {
+		_, err := db.CreateDB[pet](context.Background(), "pets; DROP TABLE x", baseURL)
+
+		if !errors.Is(err, db.ErrInvalidTableName) {
+			t.Fatalf("error = %v, want ErrInvalidTableName", err)
+		}
+	})
+
+	t.Run("returns an error when the database is unreachable", func(t *testing.T) {
+		unreachable := "postgres://u:p@127.0.0.1:1/x?sslmode=disable&connect_timeout=2"
+
+		_, err := db.CreateDB[pet](context.Background(), "pets", unreachable)
+
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+	})
+}
+
+func TestInsert(t *testing.T) {
+	t.Run("stores values containing quotes and SQL as plain data", func(t *testing.T) {
+		pets := newPets(t)
+		tricky := pet{ID: "o'brien", Name: `Rex "the" 'dog'; DROP TABLE x; --`}
+
+		if err := pets.Insert(context.Background(), tricky); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+
+		got, err := pets.Get(context.Background(), tricky.ID)
+		if err != nil || got != tricky {
+			t.Fatalf("Get = %+v, %v; want %+v", got, err, tricky)
+		}
+	})
+
+	t.Run("returns ErrAlreadyExists for a key that is taken", func(t *testing.T) {
+		pets := newPets(t)
+		if err := pets.Insert(context.Background(), pet{ID: "rex", Name: "Rex"}); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+
+		err := pets.Insert(context.Background(), pet{ID: "rex", Name: "Other"})
+
+		if !errors.Is(err, db.ErrAlreadyExists) {
+			t.Fatalf("error = %v, want ErrAlreadyExists", err)
+		}
+	})
+
+	t.Run("returns an error and stores nothing for a value that cannot be marshaled", func(t *testing.T) {
+		pets := newPets(t)
+
+		err := pets.Insert(context.Background(), pet{ID: "bad", Extra: make(chan int)})
+
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if all, err := pets.GetAll(context.Background()); err != nil || len(all) != 0 {
+			t.Fatalf("GetAll = %+v, %v; want empty", all, err)
+		}
+	})
+
+	t.Run("lets exactly one of many concurrent inserts of the same key win", func(t *testing.T) {
+		pets := newPets(t)
+		const workers = 20
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Go(func() { errs[i] = pets.Insert(context.Background(), pet{ID: "rex", Name: fmt.Sprint(i)}) })
+		}
+		wg.Wait()
+
+		wins := 0
+		for _, err := range errs {
+			switch {
+			case err == nil:
+				wins++
+			case !errors.Is(err, db.ErrAlreadyExists):
+				t.Errorf("unexpected Insert error: %v", err)
+			}
+		}
+		if wins != 1 {
+			t.Fatalf("%d inserts succeeded, want exactly 1", wins)
+		}
+	})
+}
+
+func TestUpdate(t *testing.T) {
+	t.Run("replaces the stored value", func(t *testing.T) {
+		pets := newPets(t)
+		if err := pets.Insert(context.Background(), pet{ID: "rex", Name: "Rex"}); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+
+		if err := pets.Update(context.Background(), pet{ID: "rex", Name: "Max"}); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+
+		if got, err := pets.Get(context.Background(), "rex"); err != nil || got.Name != "Max" {
+			t.Fatalf("Get = %+v, %v; want Name Max", got, err)
+		}
+	})
+
+	t.Run("returns ErrNotFound for a missing key", func(t *testing.T) {
+		pets := newPets(t)
+
+		err := pets.Update(context.Background(), pet{ID: "ghost"})
+
+		if !errors.Is(err, db.ErrNotFound) {
+			t.Fatalf("error = %v, want ErrNotFound", err)
+		}
+	})
+}
+
+func TestDelete(t *testing.T) {
+	t.Run("removes the row and returns its value", func(t *testing.T) {
+		pets := newPets(t)
+		rex := pet{ID: "rex", Name: "Rex"}
+		if err := pets.Insert(context.Background(), rex); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+
+		got, err := pets.Delete(context.Background(), "rex")
+
+		if err != nil || got != rex {
+			t.Fatalf("Delete = %+v, %v; want %+v", got, err, rex)
+		}
+		if _, err := pets.Get(context.Background(), "rex"); !errors.Is(err, db.ErrNotFound) {
+			t.Fatalf("Get after Delete error = %v, want ErrNotFound", err)
+		}
+	})
+
+	t.Run("returns ErrNotFound for a missing key", func(t *testing.T) {
+		pets := newPets(t)
+
+		_, err := pets.Delete(context.Background(), "ghost")
+
+		if !errors.Is(err, db.ErrNotFound) {
+			t.Fatalf("error = %v, want ErrNotFound", err)
+		}
+	})
+}
+
+func TestGet(t *testing.T) {
+	t.Run("treats an injection attempt as a plain key", func(t *testing.T) {
+		pets := newPets(t)
+		if err := pets.Insert(context.Background(), pet{ID: "rex"}); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+
+		_, err := pets.Get(context.Background(), "x' OR '1'='1")
+
+		if !errors.Is(err, db.ErrNotFound) {
+			t.Fatalf("error = %v, want ErrNotFound", err)
+		}
+	})
+
+	t.Run("returns context.Canceled for a canceled context", func(t *testing.T) {
+		pets := newPets(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_, err := pets.Get(ctx, "rex")
+
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("returns a real error, not ErrNotFound, when the query fails", func(t *testing.T) {
+		pets := newPets(t)
+		pets.Close()
+
+		_, err := pets.Get(context.Background(), "rex")
+
+		if err == nil || errors.Is(err, db.ErrNotFound) {
+			t.Fatalf("error = %v, want a non-ErrNotFound failure", err)
+		}
+	})
+}
+
+func TestConnections(t *testing.T) {
+	// Postgres allows 100 connections by default; leaking one per write fails fast.
+	t.Run("150 insert, update and delete cycles do not exhaust connections", func(t *testing.T) {
+		pets := newPets(t)
+		ctx := context.Background()
+
+		for i := range 150 {
+			p := pet{ID: fmt.Sprint(i), Name: "a"}
+			if err := pets.Insert(ctx, p); err != nil {
+				t.Fatalf("Insert #%d: %v", i, err)
+			}
+			p.Name = "b"
+			if err := pets.Update(ctx, p); err != nil {
+				t.Fatalf("Update #%d: %v", i, err)
+			}
+			if _, err := pets.Delete(ctx, p.ID); err != nil {
+				t.Fatalf("Delete #%d: %v", i, err)
+			}
+		}
+	})
+}
+
+func TestWithIndex(t *testing.T) {
+	t.Run("Insert returns ErrAlreadyExists for a key pair that is taken", func(t *testing.T) {
+		visits := newVisits(t)
+		seedVisits(t, visits, visitA1)
+
+		err := visits.Insert(context.Background(), visitA1)
+
+		if !errors.Is(err, db.ErrAlreadyExists) {
+			t.Fatalf("error = %v, want ErrAlreadyExists", err)
+		}
+	})
+
+	t.Run("Update replaces the value for the key pair", func(t *testing.T) {
+		visits := newVisits(t)
+		seedVisits(t, visits, visitA1)
+		edited := visit{Pet: "a", Date: "1", Note: "edited"}
+
+		if err := visits.Update(context.Background(), edited); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+
+		if got, err := visits.GetBoth(context.Background(), "a", "1"); err != nil || got != edited {
+			t.Fatalf("GetBoth = %+v, %v; want %+v", got, err, edited)
+		}
+	})
+
+	t.Run("GetBoth returns ErrNotFound for a missing key pair", func(t *testing.T) {
+		visits := newVisits(t)
+		seedVisits(t, visits, visitA1)
+
+		_, err := visits.GetBoth(context.Background(), "a", "2")
+
+		if !errors.Is(err, db.ErrNotFound) {
+			t.Fatalf("error = %v, want ErrNotFound", err)
+		}
+	})
+
+	t.Run("GetPrimary returns every row for the key ordered by secondary", func(t *testing.T) {
+		visits := newVisits(t)
+		seedVisits(t, visits, visitA2, visitB1, visitA1)
+
+		got, err := visits.GetPrimary(context.Background(), "a")
+
+		if err != nil || len(got) != 2 || got[0] != visitA1 || got[1] != visitA2 {
+			t.Fatalf("GetPrimary = %+v, %v; want [a1 a2]", got, err)
+		}
+	})
+
+	t.Run("GetSecondary returns every row for the secondary key ordered by primary", func(t *testing.T) {
+		visits := newVisits(t)
+		seedVisits(t, visits, visitB1, visitA2, visitA1)
+
+		got, err := visits.GetSecondary(context.Background(), "1")
+
+		if err != nil || len(got) != 2 || got[0] != visitA1 || got[1] != visitB1 {
+			t.Fatalf("GetSecondary = %+v, %v; want [a1 b1]", got, err)
+		}
+	})
+
+	t.Run("GetSecondary treats an injection attempt as a plain key", func(t *testing.T) {
+		visits := newVisits(t)
+		seedVisits(t, visits, visitA1)
+
+		got, err := visits.GetSecondary(context.Background(), "x' OR '1'='1")
+
+		if err != nil || len(got) != 0 {
+			t.Fatalf("GetSecondary = %+v, %v; want no rows", got, err)
+		}
+	})
+
+	t.Run("DeleteSpecific removes and returns only that row", func(t *testing.T) {
+		visits := newVisits(t)
+		seedVisits(t, visits, visitA1, visitA2)
+
+		got, err := visits.DeleteSpecific(context.Background(), "a", "1")
+
+		if err != nil || got != visitA1 {
+			t.Fatalf("DeleteSpecific = %+v, %v; want %+v", got, err, visitA1)
+		}
+		if rest, err := visits.GetAll(context.Background()); err != nil || len(rest) != 1 || rest[0] != visitA2 {
+			t.Fatalf("GetAll = %+v, %v; want [a2]", rest, err)
+		}
+	})
+
+	t.Run("DeleteSpecific returns ErrNotFound for a missing key pair", func(t *testing.T) {
+		visits := newVisits(t)
+
+		_, err := visits.DeleteSpecific(context.Background(), "a", "1")
+
+		if !errors.Is(err, db.ErrNotFound) {
+			t.Fatalf("error = %v, want ErrNotFound", err)
+		}
+	})
+
+	t.Run("DeletePrimary removes and returns every row for the key", func(t *testing.T) {
+		visits := newVisits(t)
+		seedVisits(t, visits, visitA1, visitA2, visitB1)
+
+		got, err := visits.DeletePrimary(context.Background(), "a")
+
+		if err != nil || len(got) != 2 {
+			t.Fatalf("DeletePrimary = %+v, %v; want 2 rows", got, err)
+		}
+		if rest, err := visits.GetAll(context.Background()); err != nil || len(rest) != 1 || rest[0] != visitB1 {
+			t.Fatalf("GetAll = %+v, %v; want [b1]", rest, err)
+		}
+	})
 }
