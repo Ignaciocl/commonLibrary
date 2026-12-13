@@ -1,120 +1,78 @@
 package db
 
 import (
+	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
-	log "github.com/sirupsen/logrus"
 )
 
 type postgresWithIndex[T StorableIndex] struct {
-	postgresDb[T]
-	db        *sql.DB
-	tableName string
+	db    *sql.DB
+	table string // validated and quoted
 }
 
-func (p *postgresWithIndex[T]) DeleteSpecific(key string, secondaryKey string) T {
-	r, err := p.GetBoth(key, secondaryKey)
-	if err != nil {
-		return r
-	}
-	p.db.Query(fmt.Sprintf("delete from %s where id = '%s' and secondary = '%s'", p.tableName, key, secondaryKey))
-	return r
-}
-
-func (p *postgresWithIndex[T]) GetAll() ([]T, error) {
-	data := make([]T, 0)
-	r, err := p.db.Query(fmt.Sprintf("select * from %s", p.tableName))
-	if err != nil {
-		return data, fmt.Errorf("value not found: %v", err)
-	}
-	defer r.Close()
-	return getRows[T, *postgresWithIndex[T]](r, p)
-}
-
-func CreateDBWithIndex[T StorableIndex](table string, url string) (WithIndex[T], error) {
-	db, err := sql.Open("postgres", fmt.Sprintf("%s?sslmode=disable", url))
-
+// CreateDBWithIndex connects to url and returns a WithIndex backed by table,
+// creating the table if it does not exist. url is passed to lib/pq unchanged,
+// so set sslmode (and any other options) in it yourself.
+func CreateDBWithIndex[T StorableIndex](ctx context.Context, table string, url string) (WithIndex[T], error) {
+	conn, quoted, err := openTable(ctx, url, table,
+		"id varchar(300), secondary varchar(300), data json, PRIMARY KEY (id, secondary)")
 	if err != nil {
 		return nil, err
 	}
-	if _, err := db.Query(fmt.Sprintf("select 1 from %s", table)); err != nil {
-		if _, err := db.Query(fmt.Sprintf("create table %s(id varchar(300), secondary varchar(300), data json, PRIMARY KEY (id, secondary));", table)); err != nil {
-			log.Errorf("error while creating table: %v", err)
-			return nil, err
-		}
-	}
-	return &postgresWithIndex[T]{db: db, tableName: table, postgresDb: postgresDb[T]{db: db, tableName: table}}, err
+	return &postgresWithIndex[T]{db: conn, table: quoted}, nil
 }
 
-func (p *postgresWithIndex[T]) Insert(obj T) {
-	_, err := p.GetBoth(obj.GetPrimaryKey(), obj.GetSecondaryKey())
-	if err == nil {
-		return
-	}
-	jsonObject, _ := json.Marshal(obj)
-	log.Debugf("data is being saved: %v\n", obj)
-	r, err := p.db.Query(fmt.Sprintf("insert into %s values ('%s', '%s', '%v')", p.tableName, obj.GetPrimaryKey(), obj.GetSecondaryKey(), string(jsonObject)))
-	log.Debugf("rows returned %v, error %v\n", r, err)
-	log.Debugf("insert into %s values (%s, '%v')", p.tableName, obj.GetPrimaryKey(), string(jsonObject))
-}
-
-func (p *postgresWithIndex[T]) Update(obj T) {
-	_, err := p.GetBoth(obj.GetPrimaryKey(), obj.GetSecondaryKey())
+func (p *postgresWithIndex[T]) Insert(ctx context.Context, obj T) error {
+	data, err := encode(obj)
 	if err != nil {
-		return
+		return err
 	}
-	jsonObject, _ := json.Marshal(obj)
-	log.Debugf("data is being saved: %v\n", obj)
-	r, err := p.db.Query(fmt.Sprintf("update %s SET data='%v' where id = '%s' and secondary ='%s'", p.tableName, string(jsonObject), obj.GetPrimaryKey(), obj.GetSecondaryKey()))
-	log.Debugf("rows returned %v, error %v\n", r, err)
+	return execAffecting(ctx, p.db, ErrAlreadyExists,
+		fmt.Sprintf("INSERT INTO %s (id, secondary, data) VALUES ($1, $2, $3) ON CONFLICT (id, secondary) DO NOTHING", p.table),
+		obj.GetPrimaryKey(), obj.GetSecondaryKey(), data)
 }
 
-func (p *postgresWithIndex[T]) GetBoth(key string, secondary string) (T, error) {
-	var id string
-	var secondaryKey string
-	var d string
-	var data T
-	r, err := p.db.Query(fmt.Sprintf("select * from %s where id = '%s' and secondary ='%s'", p.tableName, key, secondary))
+func (p *postgresWithIndex[T]) Update(ctx context.Context, obj T) error {
+	data, err := encode(obj)
 	if err != nil {
-		return data, fmt.Errorf("value not found: %v", err)
+		return err
 	}
-	defer r.Close()
-	r.Next()
-	err = r.Scan(&id, &secondaryKey, &d)
-	if err != nil {
-		log.Errorf("error while getting with %s", err)
-		return data, fmt.Errorf("%w: %v", ErrNotFound, err)
-	}
-	if err := json.Unmarshal([]byte(d), &data); err != nil {
-		log.Errorf("error while unmarshalling")
-		return data, err
-	}
-	log.Debugf("%v\n", data)
-	return data, nil
+	return execAffecting(ctx, p.db, ErrNotFound,
+		fmt.Sprintf("UPDATE %s SET data = $1 WHERE id = $2 AND secondary = $3", p.table),
+		data, obj.GetPrimaryKey(), obj.GetSecondaryKey())
 }
 
-func (p *postgresWithIndex[T]) GetSecondary(secondary string) ([]T, error) {
-	r, err := p.db.Query(fmt.Sprintf("select * from %s where secondary ='%s'", p.tableName, secondary))
-	if err != nil {
-		return nil, fmt.Errorf("value not found: %v", err)
-	}
-	defer r.Close()
-	return getRows[T, *postgresWithIndex[T]](r, p)
+func (p *postgresWithIndex[T]) GetAll(ctx context.Context) ([]T, error) {
+	return queryMany[T](ctx, p.db,
+		fmt.Sprintf("SELECT data FROM %s ORDER BY id, secondary", p.table))
 }
 
-func (p *postgresWithIndex[T]) GetPrimary(key string) ([]T, error) {
-	r, err := p.db.Query(fmt.Sprintf("select * from %s where id ='%s'", p.tableName, key))
-	log.Errorf("select * from %s where id ='%s'", p.tableName, key)
-	if err != nil {
-		return nil, fmt.Errorf("value not found: %v", err)
-	}
-	defer r.Close()
-	return getRows[T, *postgresWithIndex[T]](r, p)
+func (p *postgresWithIndex[T]) GetBoth(ctx context.Context, key, secondary string) (T, error) {
+	return queryOne[T](ctx, p.db,
+		fmt.Sprintf("SELECT data FROM %s WHERE id = $1 AND secondary = $2", p.table), key, secondary)
 }
 
-func (p *postgresWithIndex[T]) scanRow(r *sql.Rows, d *string) error {
-	var id string
-	var secondary string
-	return r.Scan(&id, &secondary, d)
+func (p *postgresWithIndex[T]) GetPrimary(ctx context.Context, key string) ([]T, error) {
+	return queryMany[T](ctx, p.db,
+		fmt.Sprintf("SELECT data FROM %s WHERE id = $1 ORDER BY secondary", p.table), key)
+}
+
+func (p *postgresWithIndex[T]) GetSecondary(ctx context.Context, secondary string) ([]T, error) {
+	return queryMany[T](ctx, p.db,
+		fmt.Sprintf("SELECT data FROM %s WHERE secondary = $1 ORDER BY id", p.table), secondary)
+}
+
+func (p *postgresWithIndex[T]) DeleteSpecific(ctx context.Context, key, secondary string) (T, error) {
+	return queryOne[T](ctx, p.db,
+		fmt.Sprintf("DELETE FROM %s WHERE id = $1 AND secondary = $2 RETURNING data", p.table), key, secondary)
+}
+
+func (p *postgresWithIndex[T]) DeletePrimary(ctx context.Context, key string) ([]T, error) {
+	return queryMany[T](ctx, p.db,
+		fmt.Sprintf("DELETE FROM %s WHERE id = $1 RETURNING data", p.table), key)
+}
+
+func (p *postgresWithIndex[T]) Close() error {
+	return p.db.Close()
 }

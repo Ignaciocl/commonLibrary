@@ -1,121 +1,65 @@
 package db
 
 import (
+	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
+
 	_ "github.com/lib/pq"
-	log "github.com/sirupsen/logrus"
 )
 
 type postgresDb[T Storable] struct {
-	db        *sql.DB
-	tableName string
+	db    *sql.DB
+	table string // validated and quoted
 }
 
-func (p *postgresDb[T]) Insert(obj T) {
-	_, err := p.Get(obj.GetPrimaryKey())
-	if err == nil {
-		return
-	}
-	jsonObject, _ := json.Marshal(obj)
-	log.Debugf("data is being saved: %v\n", obj)
-	r, err := p.db.Query(fmt.Sprintf("insert into %s values ('%s', '%v')", p.tableName, obj.GetPrimaryKey(), string(jsonObject)))
-	log.Debugf("rows returned %v, error %v\n", r, err)
-	log.Debugf("insert into %s values (%s, '%v')", p.tableName, obj.GetPrimaryKey(), string(jsonObject))
-}
-
-func (p *postgresDb[T]) Update(obj T) {
-	_, err := p.Get(obj.GetPrimaryKey())
-	if err != nil {
-		return
-	}
-	jsonObject, _ := json.Marshal(obj)
-	log.Debugf("data is being saved: %v\n", obj)
-	r, err := p.db.Query(fmt.Sprintf("update %s SET data='%v' where id='%s'", p.tableName, string(jsonObject), obj.GetPrimaryKey()))
-	log.Debugf("rows returned %v, error %v\n", r, err)
-	log.Debugf("update %s SET data='%v' where id=%d", p.tableName, string(jsonObject), obj.GetPrimaryKey())
-}
-
-func (p *postgresDb[T]) Delete(key string) T {
-	r, err := p.Get(key)
-	if err != nil {
-		return r
-	}
-	p.db.Query(fmt.Sprintf("delete from %s where id = '%s'", p.tableName, key))
-	return r
-}
-
-func (p *postgresDb[T]) Get(key string) (T, error) {
-	var id string
-	var d string
-	var data T
-	log.Infof("key to find is: %s", key)
-	log.Infof("select * from %s where id = '%s'", p.tableName, key)
-	r, err := p.db.Query(fmt.Sprintf("select * from %s where id = '%s'", p.tableName, key))
-	if err != nil {
-		return data, fmt.Errorf("value not found: %v", err)
-	}
-	defer r.Close()
-	r.Next()
-	err = r.Scan(&id, &d)
-	if err != nil {
-		log.Errorf("error while getting with %s", err)
-		return data, fmt.Errorf("%w: %v", ErrNotFound, err)
-	}
-	if err := json.Unmarshal([]byte(d), &data); err != nil {
-		log.Errorf("error while unmarshalling")
-		return data, err
-	}
-	log.Debugf("%v\n", data)
-	return data, nil
-}
-
-func CreateDB[T Storable](table string, url string) (DB[T], error) {
-	db, err := sql.Open("postgres", fmt.Sprintf("%s?sslmode=disable", url))
-
+// CreateDB connects to url and returns a DB backed by table, creating the
+// table if it does not exist. url is passed to lib/pq unchanged, so set
+// sslmode (and any other options) in it yourself.
+func CreateDB[T Storable](ctx context.Context, table string, url string) (DB[T], error) {
+	conn, quoted, err := openTable(ctx, url, table,
+		"id varchar(300) PRIMARY KEY NOT NULL, data json")
 	if err != nil {
 		return nil, err
 	}
-	if _, err := db.Query(fmt.Sprintf("select 1 from %s", table)); err != nil {
-		if _, err := db.Query(fmt.Sprintf("create table %s(id varchar(300) primary key not null, data json);", table)); err != nil {
-			log.Errorf("error while creating table: %v", err)
-			return nil, err
-		}
-	}
-	return &postgresDb[T]{db: db, tableName: table}, err
+	return &postgresDb[T]{db: conn, table: quoted}, nil
 }
 
-func (p *postgresDb[T]) GetAll() ([]T, error) {
-	data := make([]T, 0)
-	r, err := p.db.Query(fmt.Sprintf("select * from %s", p.tableName))
+func (p *postgresDb[T]) Insert(ctx context.Context, obj T) error {
+	data, err := encode(obj)
 	if err != nil {
-		return data, fmt.Errorf("value not found: %v", err)
+		return err
 	}
-	defer r.Close()
-	return getRows[T, *postgresDb[T]](r, p)
+	return execAffecting(ctx, p.db, ErrAlreadyExists,
+		fmt.Sprintf("INSERT INTO %s (id, data) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING", p.table),
+		obj.GetPrimaryKey(), data)
 }
 
-func getRows[T any, S scanner](r *sql.Rows, scanner S) ([]T, error) {
-	var d string
-	data := make([]T, 0)
-	for r.Next() {
-		if err := scanner.scanRow(r, &d); err != nil {
-			log.Errorf("error while getting")
-			return data, fmt.Errorf("%w: %v", ErrNotFound, err)
-		}
-		var iData T
-		if err := json.Unmarshal([]byte(d), &iData); err != nil {
-			log.Errorf("error while unmarshalling")
-			return data, err
-		}
-		data = append(data, iData)
+func (p *postgresDb[T]) Update(ctx context.Context, obj T) error {
+	data, err := encode(obj)
+	if err != nil {
+		return err
 	}
-	return data, nil
+	return execAffecting(ctx, p.db, ErrNotFound,
+		fmt.Sprintf("UPDATE %s SET data = $1 WHERE id = $2", p.table),
+		data, obj.GetPrimaryKey())
 }
 
-func (p *postgresDb[T]) scanRow(r *sql.Rows, d *string) error {
-	var id string
-	return r.Scan(&id, d)
+func (p *postgresDb[T]) Delete(ctx context.Context, key string) (T, error) {
+	return queryOne[T](ctx, p.db,
+		fmt.Sprintf("DELETE FROM %s WHERE id = $1 RETURNING data", p.table), key)
 }
 
+func (p *postgresDb[T]) Get(ctx context.Context, key string) (T, error) {
+	return queryOne[T](ctx, p.db,
+		fmt.Sprintf("SELECT data FROM %s WHERE id = $1", p.table), key)
+}
+
+func (p *postgresDb[T]) GetAll(ctx context.Context) ([]T, error) {
+	return queryMany[T](ctx, p.db,
+		fmt.Sprintf("SELECT data FROM %s ORDER BY id", p.table))
+}
+
+func (p *postgresDb[T]) Close() error {
+	return p.db.Close()
+}
