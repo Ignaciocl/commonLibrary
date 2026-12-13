@@ -2,6 +2,7 @@ package queue
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 
 	log "github.com/sirupsen/logrus"
@@ -32,11 +33,9 @@ func (s *sqsQueue[T]) ReceiveMessage() (T, error) {
 	msg := messages[0]
 
 	err = json.Unmarshal([]byte(msg.Body), &data)
-	if err != nil {
-		err = s.svc.DeleteMessage(s.queueUrl, msg.ReceiptHandle)
-	}
+	otherError := s.svc.DeleteMessage(s.queueUrl, msg.ReceiptHandle)
 
-	return data, err
+	return data, errors.Join(err, otherError)
 }
 
 func (s *sqsQueue[T]) CreateReceiver() <-chan T {
