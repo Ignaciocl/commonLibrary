@@ -1,7 +1,9 @@
 package dynamo
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -66,15 +68,15 @@ func TestDynamoItemAndCollectionOperations(t *testing.T) {
 	}))
 	defer server.Close()
 
-	db := newTestDB(server.URL)
-	table := Dynamo[testRecord]{table: db.Table("records")}
+	table := &Dynamo[testRecord]{table: newTestDB(server.URL).Table("records")}
+	var client Table[testRecord] = table
 	record := testRecord{ID: "record-1", Sort: "2025-01", Value: "saved"}
 
-	if err := table.Put(record); err != nil {
+	if err := client.Put(context.Background(), record); err != nil {
 		t.Fatalf("Put returned error: %v", err)
 	}
 
-	got, err := table.Get(record.ID)
+	got, err := client.Get(context.Background(), record.ID)
 	if err != nil {
 		t.Fatalf("Get returned error: %v", err)
 	}
@@ -83,15 +85,15 @@ func TestDynamoItemAndCollectionOperations(t *testing.T) {
 	}
 
 	descending := false
-	results, err := table.QueryBy(
-		"id",
-		record.ID,
-		"by-value",
-		FilterData{FilterQuery: "value = ?", FilterValues: []any{"saved"}},
-		&RangeData{RangeName: "sort", RangeValue: []any{"2024-01"}, operator: dynamo.GreaterOrEqual},
-		&descending,
-		5,
-	)
+	results, err := client.QueryBy(context.Background(), QueryOptions{
+		KeyName:   "id",
+		KeyValue:  record.ID,
+		IndexName: "by-value",
+		Filter:    FilterData{FilterQuery: "value = ?", FilterValues: []any{"saved"}},
+		Range:     rangeDataPtr(NewRangeData("sort", GreaterOrEqual, "2024-01")),
+		Ascending: &descending,
+		Limit:     5,
+	})
 	if err != nil {
 		t.Fatalf("QueryBy returned error: %v", err)
 	}
@@ -99,7 +101,10 @@ func TestDynamoItemAndCollectionOperations(t *testing.T) {
 		t.Errorf("QueryBy returned %#v, want one matching record", results)
 	}
 
-	results, err = table.Scan("value = ?", []any{"saved"})
+	results, err = client.Scan(context.Background(), FilterData{
+		FilterQuery:  "value = ?",
+		FilterValues: []any{"saved"},
+	})
 	if err != nil {
 		t.Fatalf("Scan returned error: %v", err)
 	}
@@ -107,7 +112,7 @@ func TestDynamoItemAndCollectionOperations(t *testing.T) {
 		t.Errorf("Scan returned %#v, want one matching record", results)
 	}
 
-	deleted, err := table.Delete(record.ID)
+	deleted, err := client.Delete(context.Background(), record.ID)
 	if err != nil {
 		t.Fatalf("Delete returned error: %v", err)
 	}
@@ -141,7 +146,7 @@ func TestCreateDynamoTableCreatesMissingTable(t *testing.T) {
 	}))
 	defer server.Close()
 
-	table, err := CreateDynamoTable[testRecord]("records", newTestDB(server.URL))
+	table, err := CreateDynamoTable[testRecord](context.Background(), "records", newTestDB(server.URL))
 	if err != nil {
 		t.Fatalf("CreateDynamoTable returned error: %v", err)
 	}
@@ -170,7 +175,7 @@ func TestCreateDynamoTableDoesNotCreateActiveTable(t *testing.T) {
 	}))
 	defer server.Close()
 
-	table, err := CreateDynamoTable[testRecord]("records", newTestDB(server.URL))
+	table, err := CreateDynamoTable[testRecord](context.Background(), "records", newTestDB(server.URL))
 	if err != nil {
 		t.Fatalf("CreateDynamoTable returned error: %v", err)
 	}
@@ -191,10 +196,51 @@ func TestCreateDynamoTableReturnsUnexpectedDescribeError(t *testing.T) {
 	}))
 	defer server.Close()
 
-	_, err := CreateDynamoTable[testRecord]("records", newTestDB(server.URL))
+	_, err := CreateDynamoTable[testRecord](context.Background(), "records", newTestDB(server.URL))
 	if err == nil || !strings.Contains(err.Error(), "InternalServerError") {
 		t.Fatalf("expected InternalServerError, got %v", err)
 	}
+}
+
+func TestDynamoOperationHonorsCanceledContext(t *testing.T) {
+	requestReceived := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requestReceived <- struct{}{}
+		io.WriteString(w, `{}`)
+	}))
+	defer server.Close()
+
+	table := &Dynamo[testRecord]{table: newTestDB(server.URL).Table("records")}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := table.Get(ctx, "record-1")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Get error = %v, want context.Canceled", err)
+	}
+	select {
+	case <-requestReceived:
+		t.Fatal("canceled operation unexpectedly reached DynamoDB")
+	default:
+	}
+}
+
+func TestQueryByRejectsUnsupportedRangeOperator(t *testing.T) {
+	table := &Dynamo[testRecord]{table: newTestDB("http://127.0.0.1:1").Table("records")}
+	_, err := table.QueryBy(context.Background(), QueryOptions{
+		KeyName:  "id",
+		KeyValue: "record-1",
+		Range: &RangeData{
+			RangeName: "sort",
+		},
+	})
+	if err == nil || err.Error() != "dynamo: unsupported range operator" {
+		t.Fatalf("QueryBy error = %v, want unsupported range operator", err)
+	}
+}
+
+func rangeDataPtr(data RangeData) *RangeData {
+	return &data
 }
 
 func newTestDB(endpoint string) *dynamo.DB {
