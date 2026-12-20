@@ -28,6 +28,33 @@ jobs:
       - name: Vet queue package
         run: go vet ./queue
 
+  # Runs the auth tests against real AWS Cognito. Skipped until the repo variable AWS_TEST_ROLE_ARN is
+  # set to an IAM role this repo can assume via OIDC, with cognito-idp:* on
+  # user pools. Each run creates a throwaway user pool and deletes it.
+  cognito-aws:
+    if: vars.AWS_TEST_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_TEST_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_TEST_REGION || 'us-east-1' }}
+      - name: Run auth tests against AWS Cognito
+        env:
+          COGNITO_TEST_AWS: "1"
+        run: go test -count=1 ./auth
+
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'release'
     needs: test
